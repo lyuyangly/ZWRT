@@ -36,7 +36,6 @@ ZTE_ONU_COMMON_PACKAGES := \
 	$(ZTE_ONU_USB_PACKAGES) \
 	dnsmasq-full ip-full ip-bridge mdio-tools i2c-tools \
 	firewall4 \
-	luci-theme-design \
 	ppp ppp-mod-pppoe \
 	odhcp6c odhcpd-ipv6only \
 	openssh-sftp-server \
