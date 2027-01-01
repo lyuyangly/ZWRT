@@ -58,13 +58,19 @@
 #include <linux/vmalloc.h>
 
 #include <linux/if_bridge.h>
+#include <linux/inetdevice.h>
 #include <linux/rtnetlink.h>
 #include <linux/workqueue.h>
+#if IS_ENABLED(CONFIG_IPV6)
+#include <net/addrconf.h>
+#include <net/ipv6.h>
+#endif
 #include <net/gso.h>
 #include <net/switchdev.h>
 
 #include "nnp_kmod.h"
 #include "nnp_ext_internal.h"
+#include "nnp_coord.h"
 
 static struct platform_driver nnp_platform_driver;
 static void nnp_kmod_seed_tnl_rss_locked(struct nnp_kmod_priv *vpriv);
@@ -83,6 +89,53 @@ static void nnp_fttr_restore_l2_fdb_slots(struct nnp_kmod_priv *vpriv,
 					  const unsigned long *recheck);
 static void nnp_l2_fdb_flush_port_locked(struct nnp_kmod_priv *vpriv,
 					 u8 hw_port);
+
+static int nnp_inetaddr_event(struct notifier_block *nb, unsigned long event,
+			      void *ptr)
+{
+	struct nnp_kmod_priv *vpriv =
+		container_of(nb, struct nnp_kmod_priv, inetaddr_nb);
+	struct in_ifaddr *ifa = ptr;
+	struct nnp_coord_inval_ev ev;
+
+	if (event != NETDEV_DOWN || !ifa || !ifa->ifa_local ||
+	    ipv4_is_loopback(ifa->ifa_local))
+		return NOTIFY_DONE;
+
+	memset(&ev, 0, sizeof(ev));
+	ev.kind = NNP_COORD_INVAL_IP4;
+	ev.flags = NNP_COORD_INVAL_F_RESYNC_FT;
+	ev.ip4_h = ntohl(ifa->ifa_local);
+	nnp_coord_inval_async(vpriv, &ev);
+	return NOTIFY_DONE;
+}
+
+#if IS_ENABLED(CONFIG_IPV6)
+/* Runs under atomic_notifier_chain: strictly non-blocking (`inval_async`). */
+static int nnp_inet6addr_event(struct notifier_block *nb, unsigned long event,
+			       void *ptr)
+{
+	struct nnp_kmod_priv *vpriv =
+		container_of(nb, struct nnp_kmod_priv, inet6addr_nb);
+	struct inet6_ifaddr *ifa6 = ptr;
+	struct nnp_coord_inval_ev ev;
+	int k;
+
+	if (event != NETDEV_DOWN || !ifa6)
+		return NOTIFY_DONE;
+	if (ipv6_addr_type(&ifa6->addr) &
+	    (IPV6_ADDR_LOOPBACK | IPV6_ADDR_LINKLOCAL))
+		return NOTIFY_DONE;
+
+	memset(&ev, 0, sizeof(ev));
+	ev.kind = NNP_COORD_INVAL_IP6;
+	ev.flags = NNP_COORD_INVAL_F_RESYNC_FT;
+	for (k = 0; k < 4; ++k)
+		ev.ip6_h[k] = ntohl(ifa6->addr.s6_addr32[k]);
+	nnp_coord_inval_async(vpriv, &ev);
+	return NOTIFY_DONE;
+}
+#endif
 
 static const struct nnp_chip_caps nnp_chip_caps_133 = {
 	.chip_subdir = "zx279133",
@@ -548,6 +601,7 @@ static int nnp_idm_rings_prepare(struct nnp_priv *priv)
 	priv->tx_prod = priv->tx_done_hw & (NNP_IDM_TX_DEPTH - 1U);
 	priv->tx_cons = priv->tx_prod;
 	priv->tx_pending = 0U;
+	priv->tx_notify_pending = 0U;
 
 	priv->q0_tx_done_hw =
 		readl(idm + nnp_idm_tx_done_reg(NNP_IDM_OMCI_TX_QUEUE)) &
@@ -770,7 +824,7 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 							if (cinfo.kind == NNP_PON_RX_CTRL_ITU_OMCI ||
 							    cinfo.kind == NNP_PON_RX_CTRL_EPON_OAM) {
 								nnp_pon_rx_ctrl_ingest(
-									priv, &cinfo,
+									priv, napi, &cinfo,
 									(const u8 *)priv->rx_pool[found].virt +
 									cinfo.payload_off, w1);
 								goto repost_rx_buf;
@@ -911,61 +965,75 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
 										goto repost_rx_buf;
 									}
 								}
-								if ((m3 & 0xffffffc0U) == NNP_FAKEIP_PUNT_MAGIC_HI ||
-								    (m3 & 0xffffffc0U) == NNP_FAKEIP_LEGACY_MAGIC_HI ||
-								    m3 == 0x46414b45U ||
-								    rx_info.is_fakeip_tun) {
-									gs->fakeip_frames++;
-									skb->mark = m3;
-								} else if (rx_info.is_acl_audit) {
-									gs->acl_audit_frames++;
-									skb->mark = rx_info.skb_mark;
-								} else if (rx_info.is_woe_ba_warmup) {
-									/*
-									 * V1-1: Raw pre-NAT / pre-PPPoE ingress frame punted
-									 * because target STA TID lacks TX BA. Fall through to
-									 * ingress `rx_dev` `napi_gro_receive()` so Linux runs
-									 * PPPoE decap / NAT / routing to the exact VAP and
-									 * triggers mac80211 TX ADDBA cleanly.
-									 */
-									gs->woe_warmup_frames++;
-								} else if (rx_info.is_mcast_punt ||
-									   rx_info.is_fttr_roam_punt ||
-									   rx_info.is_bridge_hairpin) {
-									skb->mark = rx_info.skb_mark;
-								}
-								if (unlikely(rx_info.is_wiretap_mirror ||
-									     m3 == NNP_WIRETAP_DEFAULT_TAG ||
-									     (vpriv->v2_drv &&
-									      vpriv->v2_drv->wiretap_rules_installed > 0U &&
-									      m3 != 0U &&
-									      !rx_info.is_fakeip_tun &&
-									      !rx_info.is_acl_audit &&
-									      !rx_info.is_woe_ba_warmup))) {
-									struct net_device *tap =
-										READ_ONCE(priv->tap_ndev);
+								{
+									bool is_hw_fakeip =
+										(m3 & 0xffffffc0U) == NNP_FAKEIP_PUNT_MAGIC_HI ||
+										(m3 & 0xffffffc0U) == NNP_FAKEIP_LEGACY_MAGIC_HI ||
+										m3 == 0x46414b45U ||
+										rx_info.is_fakeip_tun;
 
-									if (tap && (tap->flags & IFF_UP)) {
-										struct sk_buff *tskb =
-											skb_clone(skb, GFP_ATOMIC);
+									if (is_hw_fakeip) {
+										gs->fakeip_frames++;
+										skb->mark = m3;
+									} else if (rx_info.is_acl_audit) {
+										gs->acl_audit_frames++;
+										skb->mark = rx_info.skb_mark;
+									} else if (rx_info.is_woe_ba_warmup) {
+										/*
+										 * V1-1: Raw pre-NAT / pre-PPPoE ingress frame punted
+										 * because target STA TID lacks TX BA. Fall through to
+										 * ingress `rx_dev` `napi_gro_receive()` so Linux runs
+										 * PPPoE decap / NAT / routing to the exact VAP and
+										 * triggers mac80211 TX ADDBA cleanly.
+										 */
+										gs->woe_warmup_frames++;
+									} else if (rx_info.is_mcast_punt ||
+										   rx_info.is_fttr_roam_punt ||
+										   rx_info.is_bridge_hairpin) {
+										skb->mark = rx_info.skb_mark;
+									}
+									if (unlikely(rx_info.is_wiretap_mirror ||
+										     m3 == NNP_WIRETAP_DEFAULT_TAG ||
+										     (vpriv->v2_drv &&
+										      vpriv->v2_drv->wiretap_rules_installed > 0U &&
+										      m3 != 0U &&
+										      !rx_info.is_fakeip_tun &&
+										      !rx_info.is_acl_audit &&
+										      !rx_info.is_woe_ba_warmup))) {
+										struct net_device *tap =
+											READ_ONCE(priv->tap_ndev);
 
-										if (tskb) {
-											if (tap->tstats)
-												dev_sw_netstats_rx_add(
-													tap, tskb->len);
-											tskb->protocol =
-												eth_type_trans(tskb, tap);
-											tskb->pkt_type =
-												PACKET_OTHERHOST;
-											netif_receive_skb(tskb);
+										if (tap && (tap->flags & IFF_UP)) {
+											struct sk_buff *tskb =
+												skb_clone(skb, GFP_ATOMIC);
+
+											if (tskb) {
+												if (tap->tstats)
+													dev_sw_netstats_rx_add(
+														tap, tskb->len);
+												tskb->protocol =
+													eth_type_trans(tskb, tap);
+												tskb->pkt_type =
+													PACKET_OTHERHOST;
+												netif_receive_skb(tskb);
+											}
 										}
 									}
-								}
-								if ((rx_dev->features & NETIF_F_RXCSUM) &&
-								    !(w1 & BIT(15)) &&
-								    nnp_idm_check_rx_l4_csum(skb->data, skb->len)) {
-									skb->ip_summed = CHECKSUM_UNNECESSARY;
-									gs->hw_csum_ok++;
+									if ((rx_dev->features & NETIF_F_RXCSUM) &&
+									    !(w1 & BIT(15)) &&
+									    nnp_idm_check_rx_l4_csum(skb->data, skb->len)) {
+										skb->ip_summed = CHECKSUM_UNNECESSARY;
+										gs->hw_csum_ok++;
+									}
+									if (!rx_info.is_mcast_punt &&
+									    !rx_info.is_acl_audit &&
+									    !rx_info.is_woe_ba_warmup &&
+									    !rx_info.is_fttr_roam_punt &&
+									    !rx_info.is_bridge_hairpin &&
+									    nnp_ctl_tun_v2_rx_hook(vpriv, skb, is_hw_fakeip, m3)) {
+										gs->packets_ok++;
+										goto repost_rx_buf;
+									}
 								}
 								skb->protocol =
 									eth_type_trans(skb, rx_dev);
@@ -1117,12 +1185,39 @@ netdev_features_t nnp_features_check(struct sk_buff *skb,
 				      struct net_device *dev,
 				      netdev_features_t features)
 {
-	(void)dev;
-	/* FG-NNP-02: Force stack GSO segmentation on nonlinear / paged GSO skbs */
-	if (skb_is_gso(skb) &&
-	    (skb_is_nonlinear(skb) || skb_shinfo(skb)->nr_frags > 0))
+	features = vlan_features_check(skb, features);
+	/*
+	 * IDM TX requires 1 linear frame per descriptor. Advertise NETIF_F_SG
+	 * on dev->features so TCP/kTLS and stacked bridges (br-lan) keep GSO
+	 * enabled, then strip NETIF_F_SG and GSO here so validate_xmit_skb()
+	 * emits single-shot linear segments with netdev_xmit_more().
+	 */
+	features &= ~NETIF_F_SG;
+	if (skb_is_gso(skb))
 		features &= ~NETIF_F_GSO_MASK;
 	return features;
+}
+
+static inline void nnp_idm_cpu_tx_flush_locked(struct nnp_priv *priv)
+{
+	u32 count = priv->tx_notify_pending;
+
+	if (!count)
+		return;
+	dma_wmb();
+	writel(count << 17,
+	       priv->nppt_base + NNP_IDM_BASE +
+	       nnp_idm_tx_doorbell_reg(NNP_IDM_CPU_TX_QUEUE));
+	WRITE_ONCE(priv->tx_notify_pending, 0U);
+}
+
+static inline void nnp_idm_cpu_tx_flush(struct nnp_priv *priv)
+{
+	if (unlikely(priv->hw_ready && READ_ONCE(priv->tx_notify_pending))) {
+		spin_lock_bh(&priv->tx_lock);
+		nnp_idm_cpu_tx_flush_locked(priv);
+		spin_unlock_bh(&priv->tx_lock);
+	}
 }
 
 static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
@@ -1131,7 +1226,6 @@ static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
 	struct nnp_netdev_priv *np = netdev_priv(ndev);
 	struct nnp_priv *priv = np->core;
 	struct nnp_kmod_priv *vpriv = nnp_from_base(priv);
-	void __iomem *idm = priv->nppt_base + NNP_IDM_BASE;
 	struct nnp_idm_desc *desc;
 	dma_addr_t dma;
 	u32 pon_meta4 = NNP_PON_TX_IDLE_META4;
@@ -1241,6 +1335,7 @@ static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
 	if (priv->tx_pending >= 16U)
 		nnp_tx_reclaim_locked(priv);
 	if (priv->tx_pending >= NNP_IDM_TX_DEPTH - 1U) {
+		nnp_idm_cpu_tx_flush_locked(priv);
 		nnp_tx_reclaim_locked(priv);
 		if (priv->tx_pending >= NNP_IDM_TX_DEPTH - 1U) {
 			spin_unlock_bh(&priv->tx_lock);
@@ -1260,6 +1355,7 @@ static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
 			false, 0x08000000U, false, 0U, 0U,
 			&addr0_le, body_le);
 	if (unlikely(st_err != 0)) {
+		nnp_idm_cpu_tx_flush_locked(priv);
 		spin_unlock_bh(&priv->tx_lock);
 		dma_unmap_single(priv->dev, dma, skb->len, DMA_TO_DEVICE);
 		dev_kfree_skb_any(skb);
@@ -1291,8 +1387,10 @@ static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
 
 	if (ndev->tstats)
 		dev_sw_netstats_tx_add(ndev, 1, skb->len);
-	dma_wmb();
-	writel(1U << 17, idm + nnp_idm_tx_doorbell_reg(NNP_IDM_CPU_TX_QUEUE));
+	priv->tx_notify_pending++;
+	if (!netdev_xmit_more() || priv->tx_notify_pending >= 16U ||
+	    priv->tx_pending >= NNP_IDM_TX_DEPTH - 2U)
+		nnp_idm_cpu_tx_flush_locked(priv);
 	spin_unlock_bh(&priv->tx_lock);
 	return NETDEV_TX_OK;
 }
@@ -1303,7 +1401,6 @@ static netdev_tx_t nnp_lan_xmit_one_linear(struct nnp_priv *priv,
 {
 	struct nnp_kmod_priv *vpriv = nnp_from_base(priv);
 	struct zx279133_lan_netdev_priv *lpriv = netdev_priv(ndev);
-	void __iomem *idm = priv->nppt_base + NNP_IDM_BASE;
 	struct nnp_idm_desc *desc;
 	dma_addr_t dma;
 	u32 addr0_le = 0U, body_le[7];
@@ -1345,6 +1442,7 @@ static netdev_tx_t nnp_lan_xmit_one_linear(struct nnp_priv *priv,
 	if (priv->tx_pending >= 16U)
 		nnp_tx_reclaim_locked(priv);
 	if (priv->tx_pending >= NNP_IDM_TX_DEPTH - 1U) {
+		nnp_idm_cpu_tx_flush_locked(priv);
 		nnp_tx_reclaim_locked(priv);
 		if (priv->tx_pending >= NNP_IDM_TX_DEPTH - 1U) {
 			spin_unlock_bh(&priv->tx_lock);
@@ -1359,6 +1457,7 @@ static netdev_tx_t nnp_lan_xmit_one_linear(struct nnp_priv *priv,
 		false, 0x08000000U, false, 0U, 0U,
 		&addr0_le, body_le);
 	if (unlikely(st_err != 0)) {
+		nnp_idm_cpu_tx_flush_locked(priv);
 		spin_unlock_bh(&priv->tx_lock);
 		dma_unmap_single(priv->dev, dma, skb->len, DMA_TO_DEVICE);
 		atomic64_inc(&lpriv->stats.tx_errors);
@@ -1386,8 +1485,8 @@ static netdev_tx_t nnp_lan_xmit_one_linear(struct nnp_priv *priv,
 
 	if (ndev->tstats)
 		dev_sw_netstats_tx_add(ndev, 1, skb->len);
-	dma_wmb();
-	writel(1U << 17, idm + nnp_idm_tx_doorbell_reg(NNP_IDM_CPU_TX_QUEUE));
+	priv->tx_notify_pending++;
+	nnp_idm_cpu_tx_flush_locked(priv);
 	spin_unlock_bh(&priv->tx_lock);
 	return NETDEV_TX_OK;
 }
@@ -1767,10 +1866,18 @@ netdev_tx_t nnp_netdev_xmit(struct sk_buff *skb, struct net_device *ndev)
 				break;
 			}
 		}
+		nnp_idm_cpu_tx_flush(priv);
 		priv->tx_gso_sw_segmented++;
 		return NETDEV_TX_OK;
 	}
-	return nnp_xmit_one_linear_skb(skb, ndev);
+	{
+		bool more = netdev_xmit_more();
+		netdev_tx_t ret = nnp_xmit_one_linear_skb(skb, ndev);
+
+		if (unlikely(!more || ret != NETDEV_TX_OK))
+			nnp_idm_cpu_tx_flush(priv);
+		return ret;
+	}
 }
 
 /* === `nnp_hw_ops` Bare-Metal MMIO Callbacks (`base.np_ind_lock` serialized) === */
@@ -3519,7 +3626,6 @@ static int nnp_probe_hw_inject_and_observe(void *hw_ctx, uint8_t probe_idx,
 {
 	struct nnp_kmod_priv *vpriv = hw_ctx;
 	struct nnp_priv *priv = &vpriv->base;
-	void __iomem *idm = priv->nppt_base + NNP_IDM_BASE;
 	struct sk_buff *skb;
 	struct nnp_idm_desc *desc;
 	dma_addr_t dma;
@@ -3630,8 +3736,8 @@ static int nnp_probe_hw_inject_and_observe(void *hw_ctx, uint8_t probe_idx,
 		priv->tx_slots[prod].len = dma_map_len;
 		priv->tx_prod = (prod + 1U) & (NNP_IDM_TX_DEPTH - 1U);
 		priv->tx_pending++;
-		dma_wmb();
-		writel(1U << 17, idm + nnp_idm_tx_doorbell_reg(NNP_IDM_CPU_TX_QUEUE));
+		priv->tx_notify_pending++;
+		nnp_idm_cpu_tx_flush_locked(priv);
 		spin_unlock_bh(&priv->tx_lock);
 
 		for (wait_us = 0U; wait_us < 5000U; wait_us += 50U) {
@@ -4143,10 +4249,15 @@ static const struct net_device_ops nnp_netdev_ops = {
 
 static void nnp_setup_netdev_features(struct net_device *ndev)
 {
-	/* FG-139: Strictly `NETIF_F_RXCSUM | NETIF_F_HW_TC` (ZERO TX CSUM!) */
-	ndev->hw_features |= NETIF_F_RXCSUM | NETIF_F_HW_TC;
-	ndev->features |= NETIF_F_RXCSUM | NETIF_F_HW_TC;
-	ndev->vlan_features |= NETIF_F_RXCSUM;
+	/*
+	 * FG-139: ZERO TX CSUM (`NETIF_F_HW_CSUM`/`IP_CSUM` forbidden).
+	 * Advertise `NETIF_F_SG` so TCP/kTLS and stacked bridges (`br-lan`)
+	 * keep software GSO/TSO enabled; `nnp_features_check` strips SG/GSO
+	 * before linear IDM TX submission.
+	 */
+	ndev->hw_features |= NETIF_F_RXCSUM | NETIF_F_SG | NETIF_F_HW_TC;
+	ndev->features |= NETIF_F_RXCSUM | NETIF_F_SG | NETIF_F_HW_TC;
+	ndev->vlan_features |= NETIF_F_RXCSUM | NETIF_F_SG;
 }
 
 static int nnp_tap_open(struct net_device *ndev)
@@ -4755,6 +4866,7 @@ static int nnp_dbg_status_show(struct seq_file *m, void *unused)
 			   (vpriv->v2_drv->sdt0_mgr.active_feat_mask[6] &
 			    bit) ? 1U : 0U);
 	}
+	nnp_ctl_tun_v2_debugfs_show(m, vpriv);
 	mutex_unlock(&priv->datapath_lock);
 	return 0;
 }
@@ -6722,6 +6834,29 @@ static bool nnp_l2_bridge_any_active_lockless(const struct nnp_kmod_priv *vpriv)
 	return false;
 }
 
+/* SDT 1 keys contain only effective VID and MAC. Check both kinds of live
+ * entries before publishing a new bridge and when learning on an existing one.
+ */
+static bool nnp_l2_shadow_vid_busy_locked(const struct nnp_kmod_priv *vpriv,
+					  int br_ifidx, u16 vid12)
+{
+	unsigned int i;
+
+	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
+		if (vpriv->l2_fdb_shadow[i].active &&
+		    vpriv->l2_fdb_shadow[i].vid12 == vid12 &&
+		    vpriv->l2_fdb_shadow[i].br_ifindex != br_ifidx)
+			return true;
+	}
+	for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
+		if (vpriv->mdb_shadow[i].active &&
+		    vpriv->mdb_shadow[i].vid12 == vid12 &&
+		    vpriv->mdb_shadow[i].br_ifindex != br_ifidx)
+			return true;
+	}
+	return false;
+}
+
 static bool nnp_l2_bridge_vid_allowed_locked(const struct nnp_kmod_priv *vpriv,
 					     int br_ifidx, u16 vid12)
 {
@@ -6745,19 +6880,7 @@ static bool nnp_l2_bridge_vid_allowed_locked(const struct nnp_kmod_priv *vpriv,
 		if (vpriv->l2_bridges[i].untagged_vid12 == vid12)
 			return false;
 	}
-	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
-		if (vpriv->l2_fdb_shadow[i].active &&
-		    vpriv->l2_fdb_shadow[i].vid12 == vid12 &&
-		    vpriv->l2_fdb_shadow[i].br_ifindex != br_ifidx)
-			return false;
-	}
-	for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
-		if (vpriv->mdb_shadow[i].active &&
-		    vpriv->mdb_shadow[i].vid12 == vid12 &&
-		    vpriv->mdb_shadow[i].br_ifindex != br_ifidx)
-			return false;
-	}
-	return true;
+	return !nnp_l2_shadow_vid_busy_locked(vpriv, br_ifidx, vid12);
 }
 
 static int nnp_kmod_find_primary_br_rcu(const struct nnp_kmod_priv *vpriv)
@@ -6838,101 +6961,153 @@ static void nnp_l2_fdb_clear_slot_locked(struct nnp_kmod_priv *vpriv,
 		vpriv->l2_fdb_shadow[idx].has_stat = false;
 	}
 	vpriv->l2_fdb_shadow[idx].ext_learned = false;
+	vpriv->l2_fdb_shadow[idx].flush_failures = 0U;
 	vpriv->l2_fdb_shadow[idx].last_active_jiffies = 0UL;
 	vpriv->l2_fdb_shadow[idx].br_ifindex = 0;
 	vpriv->l2_fdb_shadow[idx].br_raw_vid = 0U;
 	vpriv->l2_fdb_shadow[idx].active = false;
 }
 
-static void nnp_l2_fdb_flush_all_locked(struct nnp_kmod_priv *vpriv)
+/* SDT1 may still own both the destination and its SE_STAT slot on a
+ * failed hardware write. Try once now and at most once on each of the
+ * next three age ticks. A later explicit flush can still retire the row.
+ */
+#define NNP_L2_FLUSH_ATTEMPTS 4U
+
+static bool nnp_l2_drop_key_locked(struct nnp_kmod_priv *vpriv,
+				   const u8 *mac, u16 vid12, bool mc2uc,
+				   u8 *failures)
 {
-	struct nnp_l2_fdb_spec spec;
+	struct nnp_l2_fdb_spec spec = {};
+	int rc = 0;
+
+	if (vpriv->v2_drv->fw_loaded) {
+		memcpy(spec.dmac, mac, 6U);
+		spec.vid12 = vid12;
+		spec.is_mc2uc = mc2uc;
+		rc = nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
+	}
+	if (rc && rc != -ENOENT) {
+		if (*failures < NNP_L2_FLUSH_ATTEMPTS)
+			(*failures)++;
+		vpriv->l2_flush_pending = true;
+		return false;
+	}
+	*failures = 0U;
+	return true;
+}
+
+static bool nnp_l2_fdb_drop_slot_locked(struct nnp_kmod_priv *vpriv,
+					unsigned int i)
+{
+	if (!nnp_l2_drop_key_locked(vpriv, vpriv->l2_fdb_shadow[i].dmac,
+				    vpriv->l2_fdb_shadow[i].vid12, false,
+				    &vpriv->l2_fdb_shadow[i].flush_failures))
+		return false;
+	nnp_l2_fdb_clear_slot_locked(vpriv, i);
+	return true;
+}
+
+static bool nnp_l2_mdb_drop_slot_locked(struct nnp_kmod_priv *vpriv,
+					unsigned int i)
+{
+	if (!nnp_l2_drop_key_locked(vpriv, vpriv->mdb_shadow[i].addr,
+				    vpriv->mdb_shadow[i].vid12, true,
+				    &vpriv->mdb_shadow[i].flush_failures))
+		return false;
+	/* CPU replication still needs the current subscriber set. */
+	if (!vpriv->mdb_shadow[i].port_mask &&
+	    !memchr_inv(vpriv->mdb_shadow[i].non_wired_ifidx, 0,
+			sizeof(vpriv->mdb_shadow[i].non_wired_ifidx))) {
+		vpriv->mdb_shadow[i].active = false;
+		vpriv->mdb_shadow[i].br_ifindex = 0;
+	}
+	return true;
+}
+
+static void nnp_l2_fdb_flush_domain_locked(struct nnp_kmod_priv *vpriv,
+					   int br_ifidx)
+{
 	unsigned int i;
 
 	if (!vpriv || !vpriv->v2_drv)
 		return;
 	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
-		if (!vpriv->l2_fdb_shadow[i].active)
-			continue;
-		if (vpriv->v2_drv->fw_loaded) {
-			memset(&spec, 0, sizeof(spec));
-			memcpy(spec.dmac, vpriv->l2_fdb_shadow[i].dmac, 6U);
-			spec.vid12 = vpriv->l2_fdb_shadow[i].vid12;
-			(void)nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
-		}
-		nnp_l2_fdb_clear_slot_locked(vpriv, i);
+		if (vpriv->l2_fdb_shadow[i].active &&
+		    (!br_ifidx || vpriv->l2_fdb_shadow[i].br_ifindex == br_ifidx))
+			nnp_l2_fdb_drop_slot_locked(vpriv, i);
 	}
 	for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
-		if (!vpriv->mdb_shadow[i].active)
+		if (!vpriv->mdb_shadow[i].active ||
+		    (br_ifidx && vpriv->mdb_shadow[i].br_ifindex != br_ifidx))
 			continue;
-		if (vpriv->v2_drv->fw_loaded) {
-			memset(&spec, 0, sizeof(spec));
-			memcpy(spec.dmac, vpriv->mdb_shadow[i].addr, 6U);
-			spec.vid12 = vpriv->mdb_shadow[i].vid12;
-			(void)nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
-		}
-		vpriv->mdb_shadow[i].active = false;
-		vpriv->mdb_shadow[i].br_ifindex = 0;
+		/* The old members have left. Keep only the key until deletion. */
 		vpriv->mdb_shadow[i].port_mask = 0ULL;
+		memset(vpriv->mdb_shadow[i].non_wired_ifidx, 0,
+		       sizeof(vpriv->mdb_shadow[i].non_wired_ifidx));
+		nnp_l2_mdb_drop_slot_locked(vpriv, i);
 	}
+}
+
+static void nnp_l2_fdb_flush_all_locked(struct nnp_kmod_priv *vpriv)
+{
+	nnp_l2_fdb_flush_domain_locked(vpriv, 0);
 }
 
 static void nnp_l2_fdb_flush_bridge_locked(struct nnp_kmod_priv *vpriv,
 					   int br_ifidx)
 {
-	struct nnp_l2_fdb_spec spec;
-	unsigned int i;
-
-	if (!vpriv || !vpriv->v2_drv || br_ifidx <= 0)
-		return;
-	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
-		if (!vpriv->l2_fdb_shadow[i].active ||
-		    vpriv->l2_fdb_shadow[i].br_ifindex != br_ifidx)
-			continue;
-		if (vpriv->v2_drv->fw_loaded) {
-			memset(&spec, 0, sizeof(spec));
-			memcpy(spec.dmac, vpriv->l2_fdb_shadow[i].dmac, 6U);
-			spec.vid12 = vpriv->l2_fdb_shadow[i].vid12;
-			(void)nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
-		}
-		nnp_l2_fdb_clear_slot_locked(vpriv, i);
-	}
-	for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
-		if (!vpriv->mdb_shadow[i].active ||
-		    vpriv->mdb_shadow[i].br_ifindex != br_ifidx)
-			continue;
-		if (vpriv->v2_drv->fw_loaded) {
-			memset(&spec, 0, sizeof(spec));
-			memcpy(spec.dmac, vpriv->mdb_shadow[i].addr, 6U);
-			spec.vid12 = vpriv->mdb_shadow[i].vid12;
-			(void)nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
-		}
-		vpriv->mdb_shadow[i].active = false;
-		vpriv->mdb_shadow[i].br_ifindex = 0;
-		vpriv->mdb_shadow[i].port_mask = 0ULL;
-	}
+	if (br_ifidx > 0)
+		nnp_l2_fdb_flush_domain_locked(vpriv, br_ifidx);
 }
 
 static void nnp_l2_fdb_flush_ifindex_locked(struct nnp_kmod_priv *vpriv,
 					    int ifindex)
 {
-	struct nnp_l2_fdb_spec spec;
 	unsigned int i;
 
 	if (!vpriv || !vpriv->v2_drv || ifindex <= 0)
 		return;
 	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
-		if (!vpriv->l2_fdb_shadow[i].active ||
-		    vpriv->l2_fdb_shadow[i].ifindex != ifindex)
-			continue;
-		if (vpriv->v2_drv->fw_loaded) {
-			memset(&spec, 0, sizeof(spec));
-			memcpy(spec.dmac, vpriv->l2_fdb_shadow[i].dmac, 6U);
-			spec.vid12 = vpriv->l2_fdb_shadow[i].vid12;
-			(void)nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
-		}
-		nnp_l2_fdb_clear_slot_locked(vpriv, i);
+		if (vpriv->l2_fdb_shadow[i].active &&
+		    vpriv->l2_fdb_shadow[i].ifindex == ifindex)
+			nnp_l2_fdb_drop_slot_locked(vpriv, i);
 	}
+}
+
+/* The age worker is the only automatic retry source. Never reschedule
+ * the resync worker from itself on a persistent I/O failure.
+ */
+static bool nnp_l2_retry_flushes_locked(struct nnp_kmod_priv *vpriv)
+{
+	bool retired = false;
+	unsigned int i;
+
+	if (!vpriv->l2_flush_pending)
+		return false;
+	vpriv->l2_flush_pending = false;
+	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
+		u8 failures = vpriv->l2_fdb_shadow[i].flush_failures;
+
+		if (!vpriv->l2_fdb_shadow[i].active || !failures)
+			continue;
+		if (failures >= NNP_L2_FLUSH_ATTEMPTS)
+			vpriv->l2_flush_pending = true;
+		else if (nnp_l2_fdb_drop_slot_locked(vpriv, i))
+			retired = true;
+	}
+	for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
+		u8 failures = vpriv->mdb_shadow[i].flush_failures;
+
+		if (!vpriv->mdb_shadow[i].active || !failures)
+			continue;
+		if (failures >= NNP_L2_FLUSH_ATTEMPTS)
+			vpriv->l2_flush_pending = true;
+		else if (nnp_l2_mdb_drop_slot_locked(vpriv, i))
+			retired = true;
+	}
+	/* A replacement ADD or an explicit DEL can also release a key. */
+	return retired || !vpriv->l2_flush_pending;
 }
 
 /*
@@ -7027,6 +7202,67 @@ static int nnp_l2_br_snap_find(const struct nnp_kmod_priv *vpriv,
 	return -1;
 }
 
+static bool nnp_l2_vid_retiring_locked(const struct nnp_kmod_priv *vpriv,
+				       u16 vid12)
+{
+	unsigned int i;
+
+	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
+		if (vpriv->l2_fdb_shadow[i].active &&
+		    vpriv->l2_fdb_shadow[i].flush_failures &&
+		    vpriv->l2_fdb_shadow[i].vid12 == vid12)
+			return true;
+	}
+	for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
+		if (vpriv->mdb_shadow[i].active &&
+		    vpriv->mdb_shadow[i].flush_failures &&
+		    vpriv->mdb_shadow[i].vid12 == vid12)
+			return true;
+	}
+	return false;
+}
+
+/* A VID that looked free during selection may still have an SDT1 owner
+ * after the old bridge was flushed. Keep unchanged assignments, including
+ * their ability to replace a failed key, but do not give it to a new one.
+ */
+static void nnp_l2_defer_retiring_vids_locked(struct nnp_kmod_priv *vpriv,
+					      unsigned int cand_cnt,
+					      u16 *sink, u64 *subif_mask)
+{
+	bool defer_sink = *sink && nnp_l2_vid_retiring_locked(vpriv, *sink);
+	unsigned int i;
+
+	if (defer_sink)
+		*sink = 0U;
+	for (i = 0U; i < NNP_MAX_L2_BRIDGES; ++i) {
+		int oi;
+
+		if (!vpriv->l2_sync_new[i].active)
+			continue;
+		oi = nnp_l2_br_snap_find(vpriv, false,
+					 vpriv->l2_sync_new[i].br_ifindex);
+		if (oi >= 0 && vpriv->l2_sync_old[oi].untagged_vid12 ==
+			       vpriv->l2_sync_new[i].untagged_vid12 &&
+		    vpriv->l2_sync_old[oi].subif_only ==
+			    vpriv->l2_sync_new[i].subif_only)
+			continue;
+		if ((defer_sink && vpriv->l2_sync_new[i].subif_only) ||
+		    nnp_l2_vid_retiring_locked(vpriv,
+					       vpriv->l2_sync_new[i].untagged_vid12))
+			vpriv->l2_sync_new[i].active = false;
+	}
+	/* Several Type B bridges may share a parent. */
+	*subif_mask = 0ULL;
+	for (i = 0U; i < cand_cnt; ++i) {
+		int ni = nnp_l2_br_snap_find(vpriv, true,
+					       vpriv->l2_sync_cands[i].br_ifindex);
+
+		if (ni >= 0 && vpriv->l2_sync_new[ni].subif_only)
+			*subif_mask |= vpriv->l2_sync_cands[i].subif_hp_mask;
+	}
+}
+
 static bool nnp_l2_br_new_vid_used(const struct nnp_kmod_priv *vpriv, u16 vid12)
 {
 	unsigned int i;
@@ -7039,36 +7275,85 @@ static bool nnp_l2_br_new_vid_used(const struct nnp_kmod_priv *vpriv, u16 vid12)
 	return false;
 }
 
-static void nnp_kmod_apply_port_default_vid_locked(struct nnp_kmod_priv *vpriv,
-						   u8 hp, u16 want_vid,
-						   u64 *changed_port_mask)
+/* Fresh pseudo-VIDs and the no-FDB sink must avoid every live key.
+ * Collect the occupied range once, outside the allocation loops.
+ */
+static u16 nnp_l2_shadow_pseudo_vid_mask_locked(const struct nnp_kmod_priv *vpriv)
 {
-	u16 prev_vid;
-	int rc;
+	unsigned int i;
+	u16 mask = 0U, vid;
 
-	if (!vpriv || !vpriv->v2_drv || hp >= NNP_SDT0_MAX_PORTS)
-		return;
-	want_vid &= 0x0fffU;
-	prev_vid = READ_ONCE(vpriv->port_default_vid12[hp]);
-	rc = nnp_drv_set_port_default_vid(vpriv->v2_drv, hp, want_vid);
-	if (rc == 0) {
-		WRITE_ONCE(vpriv->port_default_vid12[hp], want_vid);
-		if (prev_vid != want_vid && changed_port_mask && hp < 64U)
-			*changed_port_mask |= BIT_ULL(hp);
+	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
+		if (!vpriv->l2_fdb_shadow[i].active)
+			continue;
+		vid = vpriv->l2_fdb_shadow[i].vid12;
+		if (vid >= NNP_L2_PSEUDO_VID_MIN && vid <= NNP_L2_PSEUDO_VID_TOP)
+			mask |= (u16)(1U << (vid - NNP_L2_PSEUDO_VID_MIN));
 	}
+	for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
+		if (!vpriv->mdb_shadow[i].active)
+			continue;
+		vid = vpriv->mdb_shadow[i].vid12;
+		if (vid >= NNP_L2_PSEUDO_VID_MIN && vid <= NNP_L2_PSEUDO_VID_TOP)
+			mask |= (u16)(1U << (vid - NNP_L2_PSEUDO_VID_MIN));
+	}
+	return mask;
+}
+
+struct nnp_l2_port_updates {
+	u64 changed_port_mask;
+	u64 retry_port_mask;
+};
+
+/* Commit the L2 mode and its ingress VID as one SDT0 row. */
+static void nnp_kmod_apply_l2_port_locked(struct nnp_kmod_priv *vpriv, u8 hp,
+					 bool enable, bool comp_lan_0703,
+					 u16 want_vid,
+					 struct nnp_l2_port_updates *ports)
+{
+	struct nnp_driver *drv = vpriv->v2_drv;
+	u16 prev_vid;
+	bool retry;
+	int rc, disable_rc;
+
+	if (hp >= NNP_SDT0_MAX_PORTS)
+		return;
+	prev_vid = READ_ONCE(vpriv->port_default_vid12[hp]);
+	retry = (vpriv->l2_port_retry & BIT_ULL(hp)) != 0ULL;
+	rc = nnp_drv_set_port_l2_config(drv, hp, enable, comp_lan_0703,
+					want_vid, retry);
+	if (!rc) {
+		WRITE_ONCE(vpriv->port_default_vid12[hp], want_vid);
+		if (prev_vid != want_vid)
+			ports->changed_port_mask |= BIT_ULL(hp);
+		return;
+	}
+	if (rc == -EINVAL || rc == -EOPNOTSUPP)
+		return;
+
+	/* A failed readback can leave the hardware ahead of the shadow.
+	 * Force a disabled row even if it matches the last confirmed one.
+	 */
+	disable_rc = nnp_drv_set_port_l2_config(drv, hp, false, false, 0U, true);
+	if (!disable_rc)
+		WRITE_ONCE(vpriv->port_default_vid12[hp], 0U);
+	ports->changed_port_mask |= BIT_ULL(hp);
+	ports->retry_port_mask |= BIT_ULL(hp);
+	dev_warn_ratelimited(vpriv->base.dev,
+			     "SDT0 port %u bridge update failed (%d), disable returned %d\n",
+			     hp, rc, disable_rc);
 }
 
 /* Caller holds `vpriv->base.datapath_lock` */
 void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 {
 	struct nnp_priv *priv;
-	struct nnp_driver *drv;
+	struct nnp_l2_port_updates ports = {};
 	unsigned int cand_cnt = 0U, next_slot = 1U;
 	u16 sys_pseudo_vid_mask = 0U;
 	u16 old_sink_vid = 0U, new_sink_vid = 0U;
 	u64 direct_br_hp_mask = 0ULL;
 	u64 subif_l2_en_mask = 0ULL;
-	u64 changed_port_mask = 0ULL;
 	int br_ifidx, old_br_ifidx;
 	bool notify_br_change = false;
 	bool any_br_remapped = false;
@@ -7082,7 +7367,6 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 	if (!vpriv || !vpriv->v2_drv || !vpriv->v2_drv->fw_loaded)
 		return;
 	priv = &vpriv->base;
-	drv = vpriv->v2_drv;
 	primary_hp = priv->primary_hw_port ?
 		priv->primary_hw_port : NNP_DEFAULT_PRIMARY_HW_PORT;
 	comp_hp = priv->companion_port ?
@@ -7256,7 +7540,9 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 		if ((sys_pseudo_vid_mask &
 		     (u16)(1U << (old_vid - NNP_L2_PSEUDO_VID_MIN))) != 0U)
 			continue;
-		if (nnp_l2_br_new_vid_used(vpriv, old_vid))
+		if (nnp_l2_br_new_vid_used(vpriv, old_vid) ||
+		    nnp_l2_shadow_vid_busy_locked(vpriv,
+				vpriv->l2_sync_cands[i].br_ifindex, old_vid))
 			continue;
 		vpriv->l2_sync_new[next_slot].active = true;
 		vpriv->l2_sync_new[next_slot].is_primary = false;
@@ -7269,6 +7555,9 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 		direct_br_hp_mask |= vpriv->l2_sync_cands[i].direct_hp_mask;
 		next_slot++;
 	}
+
+	if (cand_cnt && next_slot < NNP_MAX_L2_BRIDGES)
+		sys_pseudo_vid_mask |= nnp_l2_shadow_pseudo_vid_mask_locked(vpriv);
 
 	/* Pass 2: Allocate pseudo-VID (4094..4080) for new/migrated Type A bridges */
 	for (i = 0U; i < cand_cnt && next_slot < NNP_MAX_L2_BRIDGES; ++i) {
@@ -7336,7 +7625,9 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 		if (nnp_l2_br_snap_find(vpriv, true,
 					vpriv->l2_sync_cands[i].br_ifindex) >= 0)
 			continue;
-		if (nnp_l2_br_new_vid_used(vpriv, svid))
+		if (nnp_l2_br_new_vid_used(vpriv, svid) ||
+		    nnp_l2_shadow_vid_busy_locked(vpriv,
+				vpriv->l2_sync_cands[i].br_ifindex, svid))
 			continue;
 		if (new_sink_vid != 0U && svid == new_sink_vid)
 			continue;
@@ -7402,8 +7693,22 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 			    vpriv->l2_sync_old[i].subif_only) {
 			nnp_l2_fdb_flush_bridge_locked(
 				vpriv, vpriv->l2_sync_old[i].br_ifindex);
-			if (ni >= 0)
+			/* Slot 0 is reserved. An unselected candidate may
+			 * need a key just released by a departing bridge.
+			 * Retry once after the old slot is unpublished.
+			 */
+			if (ni >= 0 || (next_slot < NNP_MAX_L2_BRIDGES &&
+					cand_cnt >= next_slot))
 				any_br_remapped = true;
+		}
+	}
+
+	if (vpriv->l2_flush_pending) {
+		nnp_l2_defer_retiring_vids_locked(vpriv, cand_cnt, &new_sink_vid,
+						  &subif_l2_en_mask);
+		if (!vpriv->l2_sync_new[0].active) {
+			br_ifidx = 0;
+			notify_br_change = old_br_ifidx > 0;
 		}
 	}
 
@@ -7481,31 +7786,16 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 			u16 shared_vid = primary_direct_en ? primary_vid :
 					 (comp_lan_en ? 0U : primary_vid);
 
-			(void)nnp_drv_set_port_l2_bridge_enable(
-				drv, primary_hp, l2_en);
-			(void)nnp_drv_set_port_comp_lan_0703_enable(
-				drv, primary_hp,
-				comp_lan_en && !primary_direct_en);
-			nnp_kmod_apply_port_default_vid_locked(
-				vpriv, primary_hp, shared_vid,
-				&changed_port_mask);
+			nnp_kmod_apply_l2_port_locked(vpriv, primary_hp, l2_en,
+				comp_lan_en && !primary_direct_en, shared_vid,
+				&ports);
 		} else {
-			if (ndev) {
-				(void)nnp_drv_set_port_l2_bridge_enable(
-					drv, primary_hp, primary_en);
-				nnp_kmod_apply_port_default_vid_locked(
-					vpriv, primary_hp, primary_vid,
-					&changed_port_mask);
-			}
-			if (has_comp_lan) {
-				(void)nnp_drv_set_port_l2_bridge_enable(
-					drv, comp_hp, comp_lan_en);
-				(void)nnp_drv_set_port_comp_lan_0703_enable(
-					drv, comp_hp, comp_lan_en);
-				nnp_kmod_apply_port_default_vid_locked(
-					vpriv, comp_hp, 0U,
-					&changed_port_mask);
-			}
+			if (ndev)
+				nnp_kmod_apply_l2_port_locked(vpriv, primary_hp,
+					primary_en, false, primary_vid, &ports);
+			if (has_comp_lan)
+				nnp_kmod_apply_l2_port_locked(vpriv, comp_hp,
+					comp_lan_en, comp_lan_en, 0U, &ports);
 		}
 		rcu_read_lock();
 	}
@@ -7540,9 +7830,8 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 			}
 		}
 		rcu_read_unlock();
-		(void)nnp_drv_set_port_l2_bridge_enable(drv, hp, en);
-		nnp_kmod_apply_port_default_vid_locked(vpriv, hp, want_vid,
-						       &changed_port_mask);
+		nnp_kmod_apply_l2_port_locked(vpriv, hp, en, false,
+					      want_vid, &ports);
 		rcu_read_lock();
 	}
 	rcu_read_unlock();
@@ -7561,27 +7850,19 @@ void nnp_kmod_sync_l2_bridge_ports_locked(struct nnp_kmod_priv *vpriv)
 			fttr_en = (br && br->ifindex == br_ifidx);
 		}
 		rcu_read_unlock();
-		(void)nnp_drv_set_port_l2_bridge_enable(
-			drv, NNP_NNP_FTTR_UNI_PORT, fttr_en);
-		nnp_kmod_apply_port_default_vid_locked(
-			vpriv, NNP_NNP_FTTR_UNI_PORT, 0U,
-			&changed_port_mask);
+		nnp_kmod_apply_l2_port_locked(vpriv, NNP_NNP_FTTR_UNI_PORT,
+					      fttr_en, false, 0U, &ports);
 	}
 
-	/* Ensure PON port NEVER enables L2 bridge fallback or non-zero default_vid */
-	if (priv->has_pon_port) {
-		(void)nnp_drv_set_port_l2_bridge_enable(
-			drv, priv->pon_hw_port, false);
-		(void)nnp_drv_set_port_default_vid(
-			drv, priv->pon_hw_port, 0U);
-		if (priv->pon_hw_port < NNP_SDT0_MAX_PORTS)
-			WRITE_ONCE(vpriv->port_default_vid12[priv->pon_hw_port],
-				   0U);
-	}
+	/* PON never uses L2 bridge fallback or a non-zero default VID. */
+	if (priv->has_pon_port)
+		nnp_kmod_apply_l2_port_locked(vpriv, priv->pon_hw_port,
+					      false, false, 0U, &ports);
 
-	if (changed_port_mask != 0ULL)
+	WRITE_ONCE(vpriv->l2_port_retry, ports.retry_port_mask);
+	if (ports.changed_port_mask)
 		nnp_flow_offload_flush_ports_mask_locked(vpriv,
-							 changed_port_mask);
+							 ports.changed_port_mask);
 	if (any_br_remapped && vpriv->l2_fdb_wq)
 		queue_work(vpriv->l2_fdb_wq, &vpriv->l2_fdb_resync_work);
 
@@ -7596,7 +7877,7 @@ bool nnp_l2_fdb_evict_mac_locked(struct nnp_kmod_priv *vpriv,
 	struct nnp_l2_fdb_spec spec;
 	int match_idx = -1;
 	unsigned int i;
-	bool deleted;
+	int rc;
 
 	if (!vpriv || !vpriv->v2_drv || !vpriv->v2_drv->fw_loaded ||
 	    !dmac || !is_valid_ether_addr(dmac))
@@ -7615,32 +7896,25 @@ bool nnp_l2_fdb_evict_mac_locked(struct nnp_kmod_priv *vpriv,
 	memset(&spec, 0, sizeof(spec));
 	memcpy(spec.dmac, dmac, 6U);
 	spec.vid12 = vid12;
-	deleted = (nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec) == 0);
-	if (match_idx >= 0)
+	rc = nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
+	/* A failed SDT1 write can leave hardware counting into this slot. */
+	if (match_idx >= 0 && (!rc || rc == -ENOENT))
 		nnp_l2_fdb_clear_slot_locked(vpriv, (unsigned int)match_idx);
-	return deleted;
+	return rc == 0;
 }
 
 /* Caller holds `vpriv->base.datapath_lock` */
 static void nnp_l2_fdb_flush_port_locked(struct nnp_kmod_priv *vpriv,
 					 u8 hw_port)
 {
-	struct nnp_l2_fdb_spec spec;
 	unsigned int i;
 
 	if (!vpriv || !vpriv->v2_drv)
 		return;
 	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
-		if (!vpriv->l2_fdb_shadow[i].active ||
-		    vpriv->l2_fdb_shadow[i].hw_port != hw_port)
-			continue;
-		if (vpriv->v2_drv->fw_loaded) {
-			memset(&spec, 0, sizeof(spec));
-			memcpy(spec.dmac, vpriv->l2_fdb_shadow[i].dmac, 6U);
-			spec.vid12 = vpriv->l2_fdb_shadow[i].vid12;
-			(void)nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
-		}
-		nnp_l2_fdb_clear_slot_locked(vpriv, i);
+		if (vpriv->l2_fdb_shadow[i].active &&
+		    vpriv->l2_fdb_shadow[i].hw_port == hw_port)
+			nnp_l2_fdb_drop_slot_locked(vpriv, i);
 	}
 }
 
@@ -7700,21 +7974,29 @@ static void nnp_l2_fdb_apply_one_locked(struct nnp_kmod_priv *vpriv,
 	} else {
 		if (ev->is_add || ev->any_port)
 			return;
-		/* Detached-port DEL: match shadow by (dmac, hw_port, ifindex) */
+		/* The original bridge may have vanished before the queued
+		 * DEL ran. A positive ifindex still identifies its owner.
+		 */
 		for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
 			if (!vpriv->l2_fdb_shadow[i].active)
 				continue;
 			if (!ether_addr_equal(vpriv->l2_fdb_shadow[i].dmac,
 					      ev->dmac))
 				continue;
+			if (ev->br_ifindex > 0 &&
+			    vpriv->l2_fdb_shadow[i].br_ifindex != ev->br_ifindex)
+				continue;
 			if (vpriv->l2_fdb_shadow[i].hw_port != ev->hw_port ||
 			    vpriv->l2_fdb_shadow[i].ifindex != ev->ifindex)
 				continue;
 			if (ev->subif_vid != 0U) {
-				if (vpriv->l2_fdb_shadow[i].vid12 != ev->subif_vid)
+				if (vpriv->l2_fdb_shadow[i].vid12 != ev->subif_vid ||
+				    vpriv->l2_fdb_shadow[i].br_raw_vid != ev->br_raw_vid)
 					continue;
 			} else if (ev->vid12 != 0U) {
-				if (vpriv->l2_fdb_shadow[i].vid12 != ev->vid12)
+				if (vpriv->l2_fdb_shadow[i].vid12 != ev->vid12 ||
+				    (ev->hw_port != NNP_NNP_FTTR_UNI_PORT &&
+				     vpriv->l2_fdb_shadow[i].br_raw_vid != ev->br_raw_vid))
 					continue;
 			} else if (vpriv->l2_fdb_shadow[i].br_raw_vid !=
 				   ev->br_raw_vid) {
@@ -7723,8 +8005,9 @@ static void nnp_l2_fdb_apply_one_locked(struct nnp_kmod_priv *vpriv,
 			memset(&spec, 0, sizeof(spec));
 			memcpy(spec.dmac, vpriv->l2_fdb_shadow[i].dmac, 6U);
 			spec.vid12 = vpriv->l2_fdb_shadow[i].vid12;
-			(void)nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
-			nnp_l2_fdb_clear_slot_locked(vpriv, i);
+			rc = nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
+			if (!rc || rc == -ENOENT)
+				nnp_l2_fdb_clear_slot_locked(vpriv, i);
 			return;
 		}
 		return;
@@ -7753,14 +8036,18 @@ static void nnp_l2_fdb_apply_one_locked(struct nnp_kmod_priv *vpriv,
 	spec.push_comp_0703 = ev->push_comp_0703;
 
 	if (ev->is_add) {
-		int slot = (match_idx >= 0) ? match_idx :
-			   ((free_idx >= 0) ? free_idx : 0);
+		int slot = match_idx >= 0 ? match_idx : free_idx;
 		u16 stat_id = 0U;
 		u64 base_pkts = 0ULL;
 		bool got_stat = false;
 
 		if (!nnp_l2_bridge_vid_allowed_locked(vpriv, ev->br_ifindex,
 						      eff_vid12))
+			return;
+		/* Never reuse a live destination's stat slot for a different
+		 * key, including a destination waiting for SDT1 deletion.
+		 */
+		if (slot < 0)
 			return;
 		if (match_idx >= 0 && vpriv->l2_fdb_shadow[slot].has_stat) {
 			stat_id = vpriv->l2_fdb_shadow[slot].stat_id;
@@ -7789,6 +8076,7 @@ static void nnp_l2_fdb_apply_one_locked(struct nnp_kmod_priv *vpriv,
 					 vpriv->l2_fdb_shadow[slot].ext_learned);
 
 			vpriv->l2_fdb_shadow[slot].active = true;
+			vpriv->l2_fdb_shadow[slot].flush_failures = 0U;
 			vpriv->l2_fdb_shadow[slot].has_stat = got_stat;
 			vpriv->l2_fdb_shadow[slot].ext_learned = keep_ext;
 			vpriv->l2_fdb_shadow[slot].stat_id = stat_id;
@@ -7800,7 +8088,8 @@ static void nnp_l2_fdb_apply_one_locked(struct nnp_kmod_priv *vpriv,
 			vpriv->l2_fdb_shadow[slot].hw_port = ev->hw_port;
 			vpriv->l2_fdb_shadow[slot].ifindex = ev->ifindex;
 			vpriv->l2_fdb_shadow[slot].br_ifindex = ev->br_ifindex;
-		} else if (got_stat && match_idx < 0) {
+		} else if (got_stat && (match_idx < 0 ||
+					!vpriv->l2_fdb_shadow[slot].has_stat)) {
 			nnp_ft_stat_slot_free_locked(vpriv, stat_id);
 		}
 	} else if (ev->any_port) {
@@ -7808,9 +8097,9 @@ static void nnp_l2_fdb_apply_one_locked(struct nnp_kmod_priv *vpriv,
 			if (vpriv->l2_fdb_shadow[match_idx].br_ifindex !=
 			    ev->br_ifindex)
 				return;
-			(void)nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
-			nnp_l2_fdb_clear_slot_locked(vpriv,
-						     (unsigned int)match_idx);
+			rc = nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
+			if (!rc || rc == -ENOENT)
+				nnp_l2_fdb_clear_slot_locked(vpriv, match_idx);
 		} else if (vpriv->v2_drv->l2_fdb_installed > 0U &&
 			   nnp_l2_bridge_vid_allowed_locked(vpriv,
 							    ev->br_ifindex,
@@ -7819,6 +8108,12 @@ static void nnp_l2_fdb_apply_one_locked(struct nnp_kmod_priv *vpriv,
 		}
 	} else {
 		if (match_idx >= 0) {
+			/* The same wired key can represent a PVID or raw zero.
+			 * FTTR replay uses normalized VIDs and has its own GEM teardown.
+			 */
+			if (ev->hw_port != NNP_NNP_FTTR_UNI_PORT &&
+			    vpriv->l2_fdb_shadow[match_idx].br_raw_vid != ev->br_raw_vid)
+				return;
 			if (vpriv->l2_fdb_shadow[match_idx].br_ifindex !=
 				    ev->br_ifindex ||
 			    vpriv->l2_fdb_shadow[match_idx].hw_port !=
@@ -7826,9 +8121,9 @@ static void nnp_l2_fdb_apply_one_locked(struct nnp_kmod_priv *vpriv,
 			    vpriv->l2_fdb_shadow[match_idx].ifindex !=
 				    ev->ifindex)
 				return; /* MAC already moved or owned by another bridge */
-			(void)nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
-			nnp_l2_fdb_clear_slot_locked(vpriv,
-						     (unsigned int)match_idx);
+			rc = nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
+			if (!rc || rc == -ENOENT)
+				nnp_l2_fdb_clear_slot_locked(vpriv, match_idx);
 		} else if (vpriv->v2_drv->l2_fdb_installed > 0U &&
 			   nnp_l2_bridge_vid_allowed_locked(vpriv,
 							    ev->br_ifindex,
@@ -7854,18 +8149,24 @@ static void nnp_l2_fdb_age_work_fn(struct work_struct *work)
 	if (!vpriv->v2_drv || !vpriv->v2_drv->fw_loaded)
 		goto rearm;
 
+	/* Retry on the next age tick, never from the resync itself. */
+	if (READ_ONCE(vpriv->l2_port_retry) && vpriv->l2_fdb_wq)
+		queue_work(vpriv->l2_fdb_wq, &vpriv->l2_fdb_resync_work);
+
 	for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++i) {
 		u8 dmac[6];
 		u16 br_raw_vid = 0U;
-		int ifindex = 0;
+		int ifindex = 0, br_ifindex = 0;
 		bool refresh = false, expire = false;
 
 		mutex_lock(&vpriv->base.datapath_lock);
 		if (vpriv->l2_fdb_shadow[i].active &&
+		    !vpriv->l2_fdb_shadow[i].flush_failures &&
 		    vpriv->l2_fdb_shadow[i].has_stat &&
 		    vpriv->l2_fdb_shadow[i].ifindex > 0) {
 			u64 pkts = 0ULL, bytes = 0ULL;
 
+			br_ifindex = vpriv->l2_fdb_shadow[i].br_ifindex;
 			if (nnp_se_fast_stat_read(&vpriv->base,
 						  vpriv->l2_fdb_shadow[i].stat_id,
 						  &pkts, &bytes) == 0 &&
@@ -7889,6 +8190,7 @@ static void nnp_l2_fdb_age_work_fn(struct work_struct *work)
 				 * stay permanently pinned in `br_fdb`/`SDT 1`.
 				 */
 				struct nnp_l2_fdb_spec spec;
+				int rc;
 
 				memset(&spec, 0, sizeof(spec));
 				memcpy(spec.dmac, vpriv->l2_fdb_shadow[i].dmac, 6U);
@@ -7896,9 +8198,11 @@ static void nnp_l2_fdb_age_work_fn(struct work_struct *work)
 				memcpy(dmac, vpriv->l2_fdb_shadow[i].dmac, 6U);
 				br_raw_vid = vpriv->l2_fdb_shadow[i].br_raw_vid;
 				ifindex = vpriv->l2_fdb_shadow[i].ifindex;
-				(void)nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
-				nnp_l2_fdb_clear_slot_locked(vpriv, i);
-				expire = true;
+				rc = nnp_drv_l2_fdb_del(vpriv->v2_drv, &spec);
+				if (!rc || rc == -ENOENT) {
+					nnp_l2_fdb_clear_slot_locked(vpriv, i);
+					expire = true;
+				}
 			}
 		}
 		mutex_unlock(&vpriv->base.datapath_lock);
@@ -7917,13 +8221,19 @@ static void nnp_l2_fdb_age_work_fn(struct work_struct *work)
 				struct net_device *br =
 					netdev_master_upper_dev_get_rcu(ndev);
 
+				/* The port may have moved while datapath_lock was dropped. */
+				if (!br || !netif_is_bridge_master(br) ||
+				    br->ifindex != br_ifindex) {
+					rcu_read_unlock();
+					continue;
+				}
+
 				/*
 				 * Fallback when `br_raw_vid` is 0 on a bridge
 				 * with `vlan_filtering=1`: resolve port PVID
 				 * so Linux refreshes/deletes the real entry.
 				 */
-				if (info.vid == 0U && br &&
-				    br_vlan_enabled(br)) {
+				if (info.vid == 0U && br_vlan_enabled(br)) {
 					u16 pvid = 0U;
 
 					if (br_vlan_get_pvid_rcu(ndev, &pvid) == 0 &&
@@ -7938,6 +8248,11 @@ static void nnp_l2_fdb_age_work_fn(struct work_struct *work)
 			rcu_read_unlock();
 		}
 	}
+
+	mutex_lock(&vpriv->base.datapath_lock);
+	if (nnp_l2_retry_flushes_locked(vpriv) && vpriv->l2_fdb_wq)
+		queue_work(vpriv->l2_fdb_wq, &vpriv->l2_fdb_resync_work);
+	mutex_unlock(&vpriv->base.datapath_lock);
 
 rearm:
 	if (vpriv->l2_fdb_wq)
@@ -8473,6 +8788,7 @@ static int nnp_switchdev_blocking_event(struct notifier_block *nb,
 			if (match < 0 && is_add && free_i >= 0) {
 				match = free_i;
 				vpriv->mdb_shadow[match].active = true;
+				vpriv->mdb_shadow[match].flush_failures = 0U;
 				memcpy(vpriv->mdb_shadow[match].addr, mdb->addr, 6U);
 				vpriv->mdb_shadow[match].vid12 = mdb_vid12;
 				vpriv->mdb_shadow[match].br_ifindex = br_ifindex;
@@ -8528,17 +8844,12 @@ static int nnp_switchdev_blocking_event(struct notifier_block *nb,
 					spec.dst_port6 = (u8)__ffs64(pm);
 					spec.is_mc2uc = true;
 					spec.mc2uc_rewrite_dmac = false;
-					(void)nnp_drv_l2_fdb_upsert_lru(
-						vpriv->v2_drv, &spec);
+					if (!nnp_drv_l2_fdb_upsert_lru(vpriv->v2_drv,
+								      &spec))
+						vpriv->mdb_shadow[match].flush_failures = 0U;
 				} else {
 					/* 0, Wi-Fi, or >=2 subscribers -> Q2 MCDT CPU repl */
-					if (vpriv->v2_drv->fw_loaded)
-						(void)nnp_drv_l2_fdb_del(
-							vpriv->v2_drv, &spec);
-					if (pm == 0ULL && nw_cnt == 0U) {
-						vpriv->mdb_shadow[match].active = false;
-						vpriv->mdb_shadow[match].br_ifindex = 0;
-					}
+					nnp_l2_mdb_drop_slot_locked(vpriv, match);
 				}
 			}
 			mutex_unlock(&vpriv->base.datapath_lock);
@@ -9218,6 +9529,16 @@ static int nnp_plat_probe(struct platform_device *pdev)
 	vpriv->netdev_nb.notifier_call = nnp_netdev_event;
 	if (register_netdevice_notifier(&vpriv->netdev_nb) == 0)
 		vpriv->netdev_nb_registered = true;
+	if (nnp_coord_init(vpriv) == 0) {
+		vpriv->inetaddr_nb.notifier_call = nnp_inetaddr_event;
+		if (register_inetaddr_notifier(&vpriv->inetaddr_nb) == 0)
+			vpriv->inetaddr_nb_registered = true;
+#if IS_ENABLED(CONFIG_IPV6)
+		vpriv->inet6addr_nb.notifier_call = nnp_inet6addr_event;
+		if (register_inet6addr_notifier(&vpriv->inet6addr_nb) == 0)
+			vpriv->inet6addr_nb_registered = true;
+#endif
+	}
 	if (vpriv->v2_drv && vpriv->v2_drv->fw_loaded) {
 		mutex_lock(&priv->datapath_lock);
 		nnp_kmod_sync_l2_bridge_ports_locked(vpriv);
@@ -9333,6 +9654,17 @@ err_quiesce:
 		zx279133_p1376_notifier_unregister(&priv->oc_nb);
 		priv->oc_nb_registered = false;
 	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (vpriv->inet6addr_nb_registered) {
+		unregister_inet6addr_notifier(&vpriv->inet6addr_nb);
+		vpriv->inet6addr_nb_registered = false;
+	}
+#endif
+	if (vpriv->inetaddr_nb_registered) {
+		unregister_inetaddr_notifier(&vpriv->inetaddr_nb);
+		vpriv->inetaddr_nb_registered = false;
+	}
+	nnp_coord_free(vpriv);
 #ifdef NNP_HAS_XLATE_OFFLOAD
 	nnp_xlate_offload_exit(vpriv);
 #endif
@@ -9377,6 +9709,16 @@ static void nnp_remove(struct platform_device *pdev)
 		unregister_netdevice_notifier(&vpriv->netdev_nb);
 		vpriv->netdev_nb_registered = false;
 	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (vpriv->inet6addr_nb_registered) {
+		unregister_inet6addr_notifier(&vpriv->inet6addr_nb);
+		vpriv->inet6addr_nb_registered = false;
+	}
+#endif
+	if (vpriv->inetaddr_nb_registered) {
+		unregister_inetaddr_notifier(&vpriv->inetaddr_nb);
+		vpriv->inetaddr_nb_registered = false;
+	}
 	if (vpriv->switchdev_blocking_nb_registered) {
 		unregister_switchdev_blocking_notifier(
 			&vpriv->switchdev_blocking_nb);
@@ -9409,6 +9751,7 @@ static void nnp_remove(struct platform_device *pdev)
 		spin_unlock_irqrestore(&vpriv->l2_fdb_q_lock, flags);
 	}
 	nnp_ctl_cdev_exit(vpriv);
+	nnp_coord_quiesce(vpriv);
 #ifdef NNP_HAS_XLATE_OFFLOAD
 	nnp_xlate_offload_exit(vpriv);
 #endif
@@ -9419,6 +9762,7 @@ static void nnp_remove(struct platform_device *pdev)
 	debugfs_remove_recursive(priv->dbg_dir);
 	priv->dbg_dir = NULL;
 #endif
+	nnp_coord_free(vpriv);
 	/* Stop IDM IRQs and NAPI before unregister_netdev frees `tstats`. */
 	writel(0x07ffffffU, priv->nppt_base + NNP_IDM_BASE + 0x0040U);
 	if (vpriv->idm_irq > 0) {
