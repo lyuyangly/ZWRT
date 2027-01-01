@@ -811,6 +811,52 @@ static int nnp_pon_apply_uapi_datapath(struct nnp_pon_ctx *pon,
 	return 0;
 }
 
+/* Snapshot the committed software mappings, not per-slot hardware counters. */
+static void nnp_pon_snapshot_datapath(struct nnp_pon_ctx *pon,
+				      struct zte_pon_diag_snap *snap)
+{
+	unsigned long flags;
+	u32 i, g;
+
+	spin_lock_irqsave(&pon->lock, flags);
+	snap->flags |= ZTE_PON_DIAG_F_DATAPATH;
+	if (pon->service_ready)
+		snap->flags |= ZTE_PON_DIAG_F_SERVICE_READY;
+	snap->flow_count = min_t(u32, pon->flow_count, ARRAY_SIZE(snap->flows));
+	for (i = 0; i < snap->flow_count; i++) {
+		const struct zte_pon_flow *src = &pon->uapi_flows[i];
+		struct zte_pon_diag_flow *dst = &snap->flows[i];
+
+		dst->alloc_id = src->alloc_id;
+		dst->gem_id = src->gem_id;
+		dst->uni_vid = src->uni_vid;
+		dst->ani_vid = src->ani_vid;
+		dst->vlan_act = src->vlan_act;
+		dst->multicast = src->multicast;
+		dst->aes_enable = src->aes_enable;
+		dst->tx_slot = -1;
+		dst->rx_slot = -1;
+		dst->tcont_idx = 0xffU;
+		if (src->multicast || nnp_pon_mode_is_epon(pon->pon_mode))
+			continue;
+		/* Follow the current upstream GEM, not an unrelated Alloc-ID. */
+		for (g = 0; g < ARRAY_SIZE(pon->gems); g++) {
+			const struct nnp_pon_gem_cfg *gm = &pon->gems[g];
+			u8 tc = gm->tcont_idx;
+
+			if (!gm->valid || !gm->upstream_en ||
+			    gm->gem_port_id != src->gem_id)
+				continue;
+			if (tc && tc <= NNP_PON_MAX_UOPC_DATA_TCONTS &&
+			    pon->tconts[tc].valid &&
+			    pon->tconts[tc].alloc_id == src->alloc_id)
+				dst->tcont_idx = tc;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&pon->lock, flags);
+}
+
 static long nnp_pon_chr_ioctl(struct file *file, unsigned int cmd,
 			       unsigned long arg)
 {
@@ -973,107 +1019,24 @@ static long nnp_pon_chr_ioctl(struct file *file, unsigned int cmd,
 			ret = -ENOMEM;
 			break;
 		}
+		/* SET_DATAPATH updates GEMs and T-CONTs in multiple steps. */
+		mutex_lock(&pon->cfg_lock);
 		snap->version = ZTE_PON_DIAG_SNAP_VERSION;
 		snap->flags = (pon->core && pon->core->hw_ready ? BIT(0) : 0U) |
 			      (pon->mac_initialized ? BIT(1) : 0U) |
 			      (pon->core && pon->core->is_zx279132 ? BIT(2) : 0U);
 		snap->irq_cnt = pon->irq_cnt;
 		snap->omci_tx_packets = pon->omci_tx_cnt;
-		snap->flow_count = pon->flow_count;
+		nnp_pon_snapshot_datapath(pon, snap);
 		snap->scalar_count = ZTE_PON_DIAG_SCALAR_COUNT;
 		if (pon->pon_base) {
 			snap->scalars[0] = readl(pon->pon_base + NNP_PON_TOP_MAC_MODE);
 			snap->scalars[1] = readl(pon->pon_base + NNP_PON_TOP_INT_MASK);
 		}
+		mutex_unlock(&pon->cfg_lock);
 		if (copy_to_user(uarg, snap, sizeof(*snap)))
 			ret = -EFAULT;
 		kfree(snap);
-		break;
-	}
-
-	case ZTE_PON_IOC_GET_L2BR: {
-		struct zte_pon_l2br_status *st;
-		struct nnp_kmod_priv *vpriv =
-			pon->core ? nnp_from_base(pon->core) : NULL;
-		u32 k;
-
-		st = kzalloc(sizeof(*st), GFP_KERNEL);
-		if (!st) {
-			ret = -ENOMEM;
-			break;
-		}
-		st->version = ZTE_PON_L2BR_STATUS_VERSION;
-		st->active_wan_port = pon->core ? pon->core->pon_hw_port : 6U;
-		for (k = 0U; k < ZTE_PON_MAX_L2BR_SLOTS; ++k) {
-			st->slots[k].tx_mon_slot = -1;
-			st->slots[k].rx_mon_slot = -1;
-		}
-		if (vpriv && vpriv->v2_drv && vpriv->v2_drv->fw_loaded) {
-			int br_ifidx = READ_ONCE(vpriv->l2_br_ifindex);
-			u16 active_fdb = 0U;
-			u8 lan_mask = 0U;
-			size_t pos = 0U;
-
-			mutex_lock(&vpriv->base.datapath_lock);
-			for (k = 0U; k < ARRAY_SIZE(vpriv->l2_fdb_shadow); ++k) {
-				if (vpriv->l2_fdb_shadow[k].active)
-					active_fdb++;
-			}
-			st->ppu_armed = 1U;
-			st->vid_key_active = 1U;
-			st->fdb_cache_used = active_fdb;
-			st->fdb_hw_programmed =
-				(u16)min_t(u32, vpriv->v2_drv->l2_fdb_installed,
-					   65535U);
-			if (br_ifidx > 0) {
-				struct net_device *br;
-				u32 gi;
-
-				st->active_count = 1U;
-				st->slots[0].active = 1U;
-				st->slots[0].fdb_learned = active_fdb;
-				st->slots[0].fdb_hw_active =
-					st->fdb_hw_programmed;
-				rcu_read_lock();
-				br = dev_get_by_index_rcu(&init_net, br_ifidx);
-				if (br) {
-					strscpy(st->slots[0].br_name, br->name,
-						sizeof(st->slots[0].br_name));
-					st->slots[0].vlan_filtered =
-						br_vlan_enabled(br) ? 1U : 0U;
-				}
-				if (vpriv->base.pon_ndev)
-					strscpy(st->slots[0].pon_ifname,
-						vpriv->base.pon_ndev->name,
-						sizeof(st->slots[0].pon_ifname));
-				for (gi = 0U; gi < vpriv->base.ge_port_count; ++gi) {
-					struct net_device *gdev =
-						vpriv->base.ge_ports[gi].ndev;
-					u8 hp = vpriv->base.ge_ports[gi].hw_port;
-
-					if (!vpriv->base.ge_ports[gi].active ||
-					    !gdev || !netif_is_bridge_port(gdev))
-						continue;
-					if (hp < 8U)
-						lan_mask |= (u8)BIT(hp);
-					pos += scnprintf(
-						st->slots[0].lan_ports + pos,
-						sizeof(st->slots[0].lan_ports) - pos,
-						"%s%s", pos ? "," : "",
-						gdev->name);
-				}
-				rcu_read_unlock();
-				st->slots[0].lan_port_mask = lan_mask;
-			}
-			mutex_unlock(&vpriv->base.datapath_lock);
-		}
-		if (pon->pon_base && pon->mac_initialized) {
-			st->pon_sta_tx_pkts = readl(pon->pon_base + 0x140184U);
-			st->pon_sta_rx_pkts = readl(pon->pon_base + 0x140360U);
-		}
-		if (copy_to_user(uarg, st, sizeof(*st)))
-			ret = -EFAULT;
-		kfree(st);
 		break;
 	}
 
