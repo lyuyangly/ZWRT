@@ -4,7 +4,7 @@ msgstr ""
 "Language: zh_Hans\n"
 
 msgid "PON Access"
-msgstr "PON 光口接入"
+msgstr "光口接入"
 
 msgid "Link & Optical"
 msgstr "链路与光功率"
