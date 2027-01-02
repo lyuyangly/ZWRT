@@ -31,6 +31,7 @@ include $(TOPDIR)/target/linux/zte/sr1010.mk
 DEFAULT_PACKAGES += \
 	kmod-nnp \
 	kmod-tun \
+	kmod-fuse \
 	zte-core \
 	zte-client-limits \
 	zte-wan-ports \
@@ -71,9 +72,7 @@ DEFAULT_PACKAGES += \
 	zx-sec-ctl \
 	libopenssl-devcrypto \
 	openssl-util \
-	autocore \
-	luci-app-cpufreq \
-	luci-i18n-cpufreq-zh-cn
+	autocore
 
 ifneq ($(DUMP),1)
   ifneq ($(call qstrip,$(CONFIG_EXTERNAL_KERNEL_TREE))$(call qstrip,$(CONFIG_KERNEL_GIT_CLONE_URI)),)
